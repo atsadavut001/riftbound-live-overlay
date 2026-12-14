@@ -74,48 +74,98 @@ export default function AdminShopPage() {
 
   const [tab, setTab] = useState<"items" | "fluctuations">("items");
   const [thPrices, setThPrices] = useState<Record<string, number | null>>({});
+  const [globalPrices, setGlobalPrices] = useState<
+    Record<string, { price: string | null; foilPrice: string | null; productUrl?: string }>
+  >({});
+  const [usdToThb, setUsdToThb] = useState<number>(34);
   const [checking, setChecking] = useState(false);
   const [progress, setProgress] = useState({ done: 0, total: 0 });
   const THRESHOLD = 10;
 
   const checkPrices = async () => {
-    const ids = Array.from(new Set(items.map(i => i.card?.refTcgThId).filter(Boolean))) as string[];
+    const thIds = Array.from(new Set(items.map(i => i.card?.refTcgThId).filter(Boolean))) as string[];
+    const tcgpIds = Array.from(new Set(items.map(i => i.card?.refTcgPlayerId).filter(Boolean))) as string[];
     setChecking(true);
-    setProgress({ done: 0, total: ids.length });
-    const result: Record<string, number | null> = {};
-    let idx = 0, done = 0;
-    const worker = async () => {
-      while (idx < ids.length) {
-        const id = ids[idx++];
-        try {
-          const res = await fetch(`/api/prices/tcgth/${id}`);
-          const data = res.ok ? await res.json() : null;
-          result[id] = data?.price ? parseFloat(data.price) : null;
-        } catch {
-          result[id] = null;
+    setProgress({ done: 0, total: thIds.length });
+
+    const fetchThAll = async () => {
+      const result: Record<string, number | null> = {};
+      let idx = 0, done = 0;
+      const worker = async () => {
+        while (idx < thIds.length) {
+          const id = thIds[idx++];
+          try {
+            const res = await fetch(`/api/prices/tcgth/${id}`);
+            const data = res.ok ? await res.json() : null;
+            result[id] = data?.price ? parseFloat(data.price) : null;
+          } catch {
+            result[id] = null;
+          }
+          done++;
+          setProgress({ done, total: thIds.length });
         }
-        done++;
-        setProgress({ done, total: ids.length });
+      };
+      await Promise.all(Array.from({ length: 5 }, worker));
+      return result;
+    };
+
+    const fetchGlobalAll = async () => {
+      if (tcgpIds.length === 0) return { prices: {}, usdToThb: 34 };
+      try {
+        const res = await fetch(`/api/prices/tcgplayer/bulk?ids=${encodeURIComponent(tcgpIds.join(","))}`);
+        if (!res.ok) return { prices: {}, usdToThb: 34 };
+        const data = await res.json();
+        return {
+          prices: data?.prices || {},
+          usdToThb: typeof data?.usdToThb === "number" ? data.usdToThb : 34,
+        };
+      } catch {
+        return { prices: {}, usdToThb: 34 };
       }
     };
-    await Promise.all(Array.from({ length: 5 }, worker));
-    setThPrices(result);
+
+    const [thResult, globalResult] = await Promise.all([fetchThAll(), fetchGlobalAll()]);
+    setThPrices(thResult);
+    setGlobalPrices(globalResult.prices);
+    setUsdToThb(globalResult.usdToThb);
     setChecking(false);
   };
 
   useEffect(() => {
-    if (tab === "fluctuations" && !loading && Object.keys(thPrices).length === 0 && !checking) checkPrices();
+    if (tab === "fluctuations" && !loading && Object.keys(thPrices).length === 0 && Object.keys(globalPrices).length === 0 && !checking) checkPrices();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab, loading]);
 
   const fluctuations = items
     .map(item => {
-      const th = item.card?.refTcgThId ? thPrices[item.card.refTcgThId] : undefined;
-      if (th === undefined || th === null) return null;
-      return { item, th, diff: Number(item.price) - th };
+      const th = item.card?.refTcgThId ? thPrices[item.card.refTcgThId] ?? null : null;
+      const diffTh = th !== null ? Number(item.price) - th : null;
+
+      const gp = item.card?.refTcgPlayerId ? globalPrices[item.card.refTcgPlayerId] : undefined;
+      const isFoil = String(item.print || "").toLowerCase().includes("foil");
+      const rawUsd = gp ? (isFoil && gp.foilPrice ? gp.foilPrice : gp.price) : null;
+      const usd = rawUsd ? parseFloat(rawUsd) : null;
+      const globalThb = usd !== null ? usd * usdToThb : null;
+      const diffGlobal = globalThb !== null ? Number(item.price) - globalThb : null;
+
+      const maxAbsDiff = Math.max(
+        diffTh !== null ? Math.abs(diffTh) : 0,
+        diffGlobal !== null ? Math.abs(diffGlobal) : 0
+      );
+      if ((diffTh === null && diffGlobal === null) || maxAbsDiff <= THRESHOLD) return null;
+      return { item, th, diffTh, usd, globalThb, diffGlobal, maxAbsDiff, productUrl: gp?.productUrl ?? null };
     })
-    .filter((x): x is { item: any; th: number; diff: number } => !!x && Math.abs(x.diff) > THRESHOLD)
-    .sort((a, b) => Math.abs(b.diff) - Math.abs(a.diff));
+    .filter((x): x is {
+      item: any;
+      th: number | null;
+      diffTh: number | null;
+      usd: number | null;
+      globalThb: number | null;
+      diffGlobal: number | null;
+      maxAbsDiff: number;
+      productUrl: string | null;
+    } => x !== null)
+    .sort((a, b) => b.maxAbsDiff - a.maxAbsDiff);
 
   useEffect(() => {
     fetchItems();
@@ -229,33 +279,66 @@ export default function AdminShopPage() {
 
       {tab === "fluctuations" ? (
         <div className="bg-[#111] border border-[#333] rounded-xl overflow-hidden">
-          <div className="flex items-center justify-between p-4 border-b border-[#292929]">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-4 border-b border-[#292929]">
             <p className="text-sm text-gray-400">
-              {checking ? `Checking TCG Thailand prices... ${progress.done}/${progress.total}` : `Items whose shop price differs from TCG Thailand by more than ฿${THRESHOLD}`}
+              {checking
+                ? `Checking market prices... ${progress.done}/${progress.total}`
+                : `Items differing from TCG Thailand or TCGplayer (1 USD ≈ ฿${usdToThb.toFixed(2)}) by more than ฿${THRESHOLD}`}
             </p>
             <button onClick={checkPrices} disabled={checking} className="px-3 py-1 bg-[#222] rounded hover:bg-[#333] disabled:opacity-50 text-sm text-white">Refresh</button>
           </div>
           {!checking && fluctuations.length === 0 ? (
             <div className="p-8 text-center text-gray-500">No price differences over ฿{THRESHOLD}</div>
           ) : (
-            <table className="w-full text-sm">
-              <thead className="text-gray-500 text-left">
-                <tr><th className="p-3">Image</th><th className="p-3">Card</th><th className="p-3">Print</th><th className="p-3">Shop</th><th className="p-3">TCG Thailand</th><th className="p-3">Diff</th><th className="p-3"></th></tr>
-              </thead>
-              <tbody>
-                {fluctuations.map(({ item, th, diff }) => (
-                  <tr key={item.id} className="border-t border-[#292929]">
-                    <td className="p-3">{item.card?.imageUrl ? <img src={item.card.imageUrl} alt={item.card?.name || "Card"} className="h-20 w-auto rounded object-contain" /> : <span className="text-xs text-gray-500">No Image</span>}</td>
-                    <td className="p-3 text-white">{item.card?.name} <span className="text-xs text-gray-500">{item.card?.code}</span></td>
-                    <td className="p-3 text-purple-400">{item.print || "Normal"}</td>
-                    <td className="p-3 text-[var(--primary)] font-bold">฿{Number(item.price).toFixed(2)}</td>
-                    <td className="p-3 text-gray-300">฿{th.toFixed(2)}</td>
-                    <td className={`p-3 font-bold ${diff > 0 ? "text-green-400" : "text-red-400"}`}>{diff > 0 ? "+" : ""}{diff.toFixed(2)}</td>
-                    <td className="p-3 text-right"><button onClick={() => setEditingId(item.id)} className="text-blue-400 hover:underline">Edit</button></td>
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="text-gray-500 text-left">
+                  <tr>
+                    <th className="p-3">Image</th>
+                    <th className="p-3">Card</th>
+                    <th className="p-3">Print</th>
+                    <th className="p-3">Shop</th>
+                    <th className="p-3">TCG Thailand</th>
+                    <th className="p-3">Diff (TH)</th>
+                    <th className="p-3">TCGplayer</th>
+                    <th className="p-3">Diff (Global)</th>
+                    <th className="p-3"></th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
+                </thead>
+                <tbody>
+                  {fluctuations.map(({ item, th, diffTh, usd, globalThb, diffGlobal, productUrl }) => (
+                    <tr key={item.id} className="border-t border-[#292929]">
+                      <td className="p-3">{item.card?.imageUrl ? <img src={item.card.imageUrl} alt={item.card?.name || "Card"} className="h-20 w-auto rounded object-contain" /> : <span className="text-xs text-gray-500">No Image</span>}</td>
+                      <td className="p-3 text-white">{item.card?.name} <span className="text-xs text-gray-500">{item.card?.code}</span></td>
+                      <td className="p-3 text-purple-400">{item.print || "Normal"}</td>
+                      <td className="p-3 text-[var(--primary)] font-bold">฿{Number(item.price).toFixed(2)}</td>
+                      <td className="p-3 text-gray-300">{th !== null ? `฿${th.toFixed(2)}` : "-"}</td>
+                      <td className={`p-3 font-bold ${diffTh === null ? "text-gray-500" : diffTh > 0 ? "text-green-400" : "text-red-400"}`}>
+                        {diffTh !== null ? `${diffTh > 0 ? "+" : ""}${diffTh.toFixed(2)}` : "-"}
+                      </td>
+                      <td className="p-3 text-gray-300">
+                        {usd !== null && globalThb !== null ? (
+                          <div className="flex flex-col">
+                            {productUrl ? (
+                              <a href={productUrl} target="_blank" rel="noopener noreferrer" className="text-green-400 hover:underline font-medium">
+                                ${usd.toFixed(2)}
+                              </a>
+                            ) : (
+                              <span className="text-green-400 font-medium">${usd.toFixed(2)}</span>
+                            )}
+                            <span className="text-xs text-gray-500">≈ ฿{globalThb.toFixed(2)}</span>
+                          </div>
+                        ) : "-"}
+                      </td>
+                      <td className={`p-3 font-bold ${diffGlobal === null ? "text-gray-500" : diffGlobal > 0 ? "text-green-400" : "text-red-400"}`}>
+                        {diffGlobal !== null ? `${diffGlobal > 0 ? "+" : ""}${diffGlobal.toFixed(2)}` : "-"}
+                      </td>
+                      <td className="p-3 text-right"><button onClick={() => setEditingId(item.id)} className="text-blue-400 hover:underline">Edit</button></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )}
         </div>
       ) : (

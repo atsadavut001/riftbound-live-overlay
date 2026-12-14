@@ -57,18 +57,28 @@ const MultiSelect = ({ label, options, selected, onChange }: { label: string, op
 
 const CardPriceSection = ({ card }: { card: any }) => {
   const [tcgThPrice, setTcgThPrice] = useState<string | null>(null);
-  const [tcgPlayerPrice, setTcgPlayerPrice] = useState<string | null>(null);
+  const [tcgPlayerData, setTcgPlayerData] = useState<{
+    price: string | null;
+    foilPrice: string | null;
+    productUrl?: string;
+  } | null>(null);
+  const [tcgPlayerError, setTcgPlayerError] = useState(false);
   const [zberusPrice, setZberusPrice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     let isMounted = true;
     setLoading(true);
+    setTcgThPrice(null);
+    setTcgPlayerData(null);
+    setTcgPlayerError(false);
+    setZberusPrice(null);
 
     const fetchPrices = async () => {
-      let thPrice = null;
-      let playerPrice = null;
-      let shopPrice = null;
+      let thPrice: string | null = null;
+      let playerData: { price: string | null; foilPrice: string | null; productUrl?: string } | null = null;
+      let playerErr = false;
+      let shopPrice: string | null = null;
 
       const fetchTh = async () => {
         if (!card.refTcgThId) return;
@@ -77,9 +87,30 @@ const CardPriceSection = ({ card }: { card: any }) => {
           if (res.ok) {
             const data = await res.json();
             thPrice = data.price ? data.price : "N/A";
+          } else {
+            thPrice = "Error";
           }
-        } catch (err) {
+        } catch {
           thPrice = "Error";
+        }
+      };
+
+      const fetchTcgPlayer = async () => {
+        if (!card.refTcgPlayerId) return;
+        try {
+          const res = await fetch(`/api/prices/tcgplayer/${encodeURIComponent(card.refTcgPlayerId)}`);
+          if (res.ok) {
+            const data = await res.json();
+            playerData = {
+              price: data.price ?? null,
+              foilPrice: data.foilPrice ?? null,
+              productUrl: data.productUrl,
+            };
+          } else {
+            playerErr = true;
+          }
+        } catch {
+          playerErr = true;
         }
       };
 
@@ -92,22 +123,20 @@ const CardPriceSection = ({ card }: { card: any }) => {
               shopPrice = data.price;
             }
           }
-        } catch (err) {}
+        } catch {}
       };
 
-      await Promise.all([fetchTh(), fetchShop()]);
+      await Promise.all([fetchTh(), fetchTcgPlayer(), fetchShop()]);
 
-      if (card.refTcgPlayerId) {
-        playerPrice = (Math.random() * 10 + 0.5).toFixed(2);
-        await new Promise(r => setTimeout(r, 400));
-      }
-      
       if (!isMounted) return;
 
       if (card.refTcgThId) setTcgThPrice(thPrice);
-      if (card.refTcgPlayerId) setTcgPlayerPrice(playerPrice);
+      if (card.refTcgPlayerId) {
+        setTcgPlayerData(playerData);
+        setTcgPlayerError(playerErr);
+      }
       if (shopPrice !== null) setZberusPrice(shopPrice);
-      
+
       setLoading(false);
     };
 
@@ -121,6 +150,10 @@ const CardPriceSection = ({ card }: { card: any }) => {
   const buttonsCount = (card.refTcgThId ? 1 : 0) + (card.refTcgPlayerId ? 1 : 0) + (zberusPrice !== null ? 1 : 0);
   const gridClass = buttonsCount === 3 ? "sm:grid-cols-3" : buttonsCount === 2 ? "sm:grid-cols-2" : "sm:grid-cols-1";
 
+  const tcgPlayerUrl =
+    tcgPlayerData?.productUrl ||
+    (card.refTcgPlayerId ? `https://www.tcgplayer.com/product/${encodeURIComponent(card.refTcgPlayerId)}` : "#");
+
   return (
     <div className="mt-8 border-t border-[#333] pt-6">
       <h3 className="text-lg font-bold mb-4">Market Prices</h3>
@@ -132,10 +165,28 @@ const CardPriceSection = ({ card }: { card: any }) => {
           </button>
         )}
         {card.refTcgPlayerId && (
-          <button className="bg-[#1a1a1a] border border-[#333] rounded-xl p-4 flex flex-col items-center hover:border-green-500 hover:bg-[#14532d] transition-all cursor-pointer">
+          <a
+            href={tcgPlayerUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="bg-[#1a1a1a] border border-[#333] rounded-xl p-4 flex flex-col items-center hover:border-green-500 hover:bg-[#14532d]/40 transition-all cursor-pointer"
+          >
             <span className="text-green-400 text-sm font-bold mb-1">TCG Player</span>
-            {loading ? <span className="text-gray-500 text-sm animate-pulse">Checking...</span> : <span className="text-xl font-bold">${tcgPlayerPrice}</span>}
-          </button>
+            {loading ? (
+              <span className="text-gray-500 text-sm animate-pulse">Checking...</span>
+            ) : tcgPlayerError ? (
+              <span className="text-xl font-bold">Error</span>
+            ) : tcgPlayerData?.price ? (
+              <>
+                <span className="text-xl font-bold">${tcgPlayerData.price}</span>
+                {tcgPlayerData.foilPrice && tcgPlayerData.foilPrice !== tcgPlayerData.price && (
+                  <span className="text-xs text-gray-400 mt-0.5">Foil ${tcgPlayerData.foilPrice}</span>
+                )}
+              </>
+            ) : (
+              <span className="text-xl font-bold">N/A</span>
+            )}
+          </a>
         )}
         {zberusPrice !== null && (
           <button className="bg-[#1a1a1a] border border-[#333] rounded-xl p-4 flex flex-col items-center hover:border-[var(--primary)] hover:bg-[#2a1a1a] transition-all cursor-pointer">
