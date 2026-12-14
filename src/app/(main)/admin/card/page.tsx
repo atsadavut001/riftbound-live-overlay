@@ -72,6 +72,11 @@ export default function AdminCardPage() {
   const [debouncedSearchTerm, setDebouncedSearchTerm] = useState("");
   
   const [isInitialized, setIsInitialized] = useState(false);
+  const [tcgPlayerPrices, setTcgPlayerPrices] = useState<
+    Record<string, { price: string | null; foilPrice: string | null; productUrl?: string }>
+  >({});
+  const [usdToThb, setUsdToThb] = useState<number>(34);
+  const [loadingPrices, setLoadingPrices] = useState(false);
   const router = useRouter();
 
   // Load state from sessionStorage on mount
@@ -143,6 +148,29 @@ export default function AdminCardPage() {
         setCards(data.data);
         setTotal(data.total);
         setTotalPages(data.totalPages);
+
+        const tcgpIds = Array.from(
+          new Set(
+            (data.data as Array<{ refTcgPlayerId?: string }>)
+              .map((c) => c.refTcgPlayerId)
+              .filter((id): id is string => Boolean(id))
+          )
+        );
+        if (tcgpIds.length > 0) {
+          setLoadingPrices(true);
+          fetch(`/api/prices/tcgplayer/bulk?ids=${encodeURIComponent(tcgpIds.join(","))}`)
+            .then((r) => (r.ok ? r.json() : null))
+            .then((pData) => {
+              if (pData?.prices) {
+                setTcgPlayerPrices((prev) => ({ ...prev, ...pData.prices }));
+              }
+              if (typeof pData?.usdToThb === "number") {
+                setUsdToThb(pData.usdToThb);
+              }
+            })
+            .catch(() => {})
+            .finally(() => setLoadingPrices(false));
+        }
       }
     } catch (e) {
       console.error(e);
@@ -246,6 +274,7 @@ export default function AdminCardPage() {
                 <th className="px-6 py-3 font-medium">Name</th>
                 <th className="px-6 py-3 font-medium">Type</th>
                 <th className="px-6 py-3 font-medium">Rarity</th>
+                <th className="px-6 py-3 font-medium">TCGplayer</th>
                 <th className="px-6 py-3 font-medium text-right">Actions</th>
               </tr>
             </thead>
@@ -267,6 +296,46 @@ export default function AdminCardPage() {
                     <span className="px-2 py-1 bg-gray-800 rounded-md text-xs">{card.type}</span>
                   </td>
                   <td className="px-6 py-4">{card.rarity || "-"}</td>
+                  <td className="px-6 py-4">
+                    {card.refTcgPlayerId ? (() => {
+                      const gp = tcgPlayerPrices[card.refTcgPlayerId];
+                      const url =
+                        gp?.productUrl ||
+                        `https://www.tcgplayer.com/product/${encodeURIComponent(card.refTcgPlayerId)}`;
+                      const usdNum = gp?.price ? parseFloat(gp.price) : null;
+                      return (
+                        <div className="flex flex-col text-xs">
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-green-400 hover:underline font-medium"
+                          >
+                            {gp?.price ? (
+                              <>
+                                ${gp.price}
+                                {usdNum !== null && (
+                                  <span className="text-gray-400 font-normal ml-1">
+                                    (≈ ฿{(usdNum * usdToThb).toFixed(0)})
+                                  </span>
+                                )}
+                              </>
+                            ) : loadingPrices ? (
+                              <span className="text-gray-500 animate-pulse">Checking...</span>
+                            ) : (
+                              `#${card.refTcgPlayerId}`
+                            )}
+                          </a>
+                          {gp?.foilPrice && gp.foilPrice !== gp.price && (
+                            <span className="text-gray-400">Foil ${gp.foilPrice}</span>
+                          )}
+                          <span className="text-[11px] text-gray-500 font-mono">#{card.refTcgPlayerId}</span>
+                        </div>
+                      );
+                    })() : (
+                      <span className="text-gray-500">-</span>
+                    )}
+                  </td>
                   <td className="px-6 py-4 text-right space-x-3">
                     <button onClick={() => router.push(`/admin/card/${card.id}`)} className="text-blue-400 hover:text-blue-300">Edit</button>
                     <button onClick={() => handleDelete(card.id)} className="text-red-400 hover:text-red-300">Delete</button>
@@ -275,7 +344,7 @@ export default function AdminCardPage() {
               ))}
               {cards.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-6 py-8 text-center text-gray-500">No cards found.</td>
+                  <td colSpan={7} className="px-6 py-8 text-center text-gray-500">No cards found.</td>
                 </tr>
               )}
             </tbody>
