@@ -1,16 +1,28 @@
 import { NextRequest, NextResponse } from "next/server";
+import { In } from "typeorm";
 import { getDataSource } from "@/lib/db";
 import { Tournament } from "@/lib/entities/Tournament";
 import { TournamentStanding } from "@/lib/entities/TournamentStanding";
 import { Card } from "@/lib/entities/Card";
 import { MetaSyncLog } from "@/lib/entities/MetaSyncLog";
 import { requireAdmin } from "@/lib/auth";
-import { fetchTopDeckTournaments, normalizeLeader, parseDecklist, flattenDeckObj, leaderFromDeckObj } from "@/lib/topdeck";
+import {
+  fetchTopDeckTournaments,
+  normalizeLeader,
+  parseDecklist,
+  flattenDeckObj,
+  leaderFromDeckObj,
+} from "@/lib/topdeck";
+
+export const maxDuration = 60;
+
+const RECENT_TOURNAMENT_WINDOW_SEC = 3 * 24 * 60 * 60;
+const STANDING_INSERT_CHUNK_SIZE = 350;
 
 /**
  * POST /api/admin/meta/sync (admin session)
  * GET /api/admin/meta/sync (Vercel Cron, Authorization: Bearer CRON_SECRET)
- * Body: { last?: number (days back, default 30), format?: string (default "Constructed") }
+ * Body: { last?: number (days back, default 30), format?: string (default "Constructed"), force?: boolean }
  * Fetches completed Riftbound tournaments from TopDeck.gg and upserts them locally.
  */
 async function isAuthorized(req: NextRequest) {
@@ -27,6 +39,39 @@ export async function POST(req: NextRequest) {
   return runSync(req);
 }
 
+function buildLegendResolver(legendCards: Pick<Card, "id" | "name" | "imageUrl">[]) {
+  const byName = new Map<string, Pick<Card, "id" | "name" | "imageUrl">>();
+  for (const c of legendCards) {
+    const existing = byName.get(c.name);
+    if (!existing || (!existing.imageUrl && c.imageUrl)) {
+      byName.set(c.name, c);
+    }
+  }
+
+  const byBase = new Map<string, Pick<Card, "id" | "name" | "imageUrl">>();
+  for (const c of legendCards) {
+    const base = normalizeLeader(c.name);
+    if (!base) continue;
+    const direct = byName.get(base);
+    if (direct) {
+      byBase.set(base, direct);
+      continue;
+    }
+    const existing = byBase.get(base);
+    if (!existing || (!existing.imageUrl && c.imageUrl)) {
+      byBase.set(base, byName.get(c.name) ?? c);
+    }
+  }
+
+  return (leaderNorm: string, legendFullName: string | null): string | null => {
+    if (legendFullName) {
+      const fullMatch = byName.get(legendFullName);
+      if (fullMatch) return fullMatch.id;
+    }
+    return byName.get(leaderNorm)?.id ?? byBase.get(leaderNorm)?.id ?? null;
+  };
+}
+
 async function runSync(req: NextRequest) {
   if (!(await isAuthorized(req))) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
@@ -39,18 +84,69 @@ async function runSync(req: NextRequest) {
     const body = await req.json().catch(() => ({}));
     last = typeof body.last === "number" ? body.last : 30;
     format = typeof body.format === "string" ? body.format : "Constructed";
+    const force = body.force === true;
 
     const tournaments = await fetchTopDeckTournaments({ last, format });
 
     const db = await getDataSource();
-    const tRepo = db.getRepository(Tournament);
-    const sRepo = db.getRepository(TournamentStanding);
     const cardRepo = db.getRepository(Card);
+    const tRepo = db.getRepository(Tournament);
+
+    const validTids = Array.from(
+      new Set(tournaments.map((td) => td?.TID).filter((tid): tid is string => Boolean(tid)))
+    );
+
+    const [legendCards, existingTournaments] = await Promise.all([
+      cardRepo.find({
+        where: { type: "Legend" },
+        select: { id: true, name: true, imageUrl: true },
+      }),
+      validTids.length > 0
+        ? tRepo.find({ where: { tid: In(validTids) } })
+        : Promise.resolve([]),
+    ]);
+
+    const resolveLegendId = buildLegendResolver(legendCards);
+    const existingByTid = new Map(existingTournaments.map((t) => [t.tid, t]));
+
+    const existingIds = existingTournaments.map((t) => t.id);
+    const standingCountByTournamentId = new Map<string, number>();
+    if (existingIds.length > 0) {
+      const counts = await db
+        .getRepository(TournamentStanding)
+        .createQueryBuilder("s")
+        .select("s.tournamentId", "tournamentId")
+        .addSelect("COUNT(*)::int", "cnt")
+        .where("s.tournamentId IN (:...ids)", { ids: existingIds })
+        .groupBy("s.tournamentId")
+        .getRawMany<{ tournamentId: string; cnt: number | string }>();
+      for (const row of counts) {
+        standingCountByTournamentId.set(row.tournamentId, Number(row.cnt));
+      }
+    }
 
     let created = 0;
     let updated = 0;
     let skipped = 0;
     const errors: string[] = [];
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const tournamentsToSave: Tournament[] = [];
+    const updatedTournamentIds: string[] = [];
+    const preparedStandings: {
+      tournament: Tournament;
+      rows: Array<{
+        playerName: string;
+        leaderName: string | null;
+        placement: number | null;
+        wins: number;
+        losses: number;
+        draws: number;
+        decklist: string | null;
+        deckCards: { code?: string | null; name: string; qty: number; cat?: string }[];
+        leaderCardId: string | null;
+      }>;
+    }[] = [];
 
     for (const td of tournaments) {
       if (!td?.TID) {
@@ -59,72 +155,52 @@ async function runSync(req: NextRequest) {
       }
 
       try {
-        // Skip tournaments with no standings/decks at all
         const standings = Array.isArray(td.standings) ? td.standings : [];
         if (standings.length === 0) {
           skipped++;
           continue;
         }
-        // Only keep tournaments where decks are public (leader info available)
-        const rowsWithDeck = standings.filter(s => s.leader || s.deckObj?.Legend);
+        const rowsWithDeck = standings.filter((s) => s.leader || s.deckObj?.Legend);
         if (rowsWithDeck.length === 0) {
           skipped++;
           continue;
         }
 
-        // Upsert tournament
-        let tournament = await tRepo.findOne({ where: { tid: td.TID } });
-        if (!tournament) {
-          tournament = tRepo.create({ tid: td.TID });
-          created++;
-        } else {
-          updated++;
-        }
-
-        tournament.name = td.tournamentName || td.TID;
-        tournament.format = td.format || format;
-        tournament.swissNum = td.swissNum ?? 0;
-        tournament.topCut = td.topCut ?? 0;
-        tournament.playerCount = standings.length;
-        tournament.startDate = td.startDate ?? null;
-        tournament.location = [td.eventData?.city, td.eventData?.state].filter(Boolean).join(", ") || null;
-
-        // Build standings rows (one per player+leader)
-        const standingRows: { row: Partial<TournamentStanding>; legendFullName: string | null }[] = [];
+        const standingRows: (typeof preparedStandings)[number]["rows"] = [];
         const decksPayload: { player: string; leader: string; placement: number | null; decklist: string | null }[] = [];
-        const leaderNames = new Set<string>();
-        const leaderFullNames = new Set<string>();
 
         standings.forEach((s, idx) => {
           const leaderNorm = normalizeLeader(s.leader) || leaderFromDeckObj(s.deckObj) || "";
-          if (!leaderNorm) return; // no deck published for this player
+          if (!leaderNorm) return;
 
-          // Full legend card name from deckObj (e.g. "Akali, Rogue Assassin") matches Card.name
-          const legendFullName = s.deckObj?.Legend ? Object.keys(s.deckObj.Legend)[0]?.trim() || null : null;
+          const legendFullName = s.deckObj?.Legend
+            ? Object.keys(s.deckObj.Legend)[0]?.trim() || null
+            : null;
 
           const parsedCards = s.deckObj
             ? flattenDeckObj(s.deckObj)
-            : parseDecklist(s.decklist).map(c => ({ code: null, name: c.name, qty: c.qty }));
+            : parseDecklist(s.decklist).map((c) => ({ code: null, name: c.name, qty: c.qty }));
 
-          const row = {
-            playerName: s.name || `Player ${idx + 1}`,
+          const playerName = s.name || `Player ${idx + 1}`;
+          const placement = s.rank ?? s.place ?? idx + 1;
+          const decklist = s.decklist ?? null;
+
+          standingRows.push({
+            playerName,
             leaderName: leaderNorm,
-            placement: s.rank ?? s.place ?? (idx + 1),
+            placement,
             wins: s.wins ?? 0,
             losses: s.losses ?? 0,
             draws: s.draws ?? 0,
-            decklist: s.decklist ?? null,
+            decklist,
             deckCards: parsedCards,
-          };
-
-          leaderNames.add(row.leaderName);
-          if (legendFullName) leaderFullNames.add(legendFullName);
-          standingRows.push({ row, legendFullName });
+            leaderCardId: resolveLegendId(leaderNorm, legendFullName),
+          });
           decksPayload.push({
-            player: row.playerName,
-            leader: row.leaderName,
-            placement: row.placement,
-            decklist: row.decklist,
+            player: playerName,
+            leader: leaderNorm,
+            placement,
+            decklist,
           });
         });
 
@@ -133,61 +209,102 @@ async function runSync(req: NextRequest) {
           continue;
         }
 
+        const nextName = td.tournamentName || td.TID;
+        const nextFormat = td.format || format;
+        const nextSwissNum = td.swissNum ?? 0;
+        const nextTopCut = td.topCut ?? 0;
+        const nextStartDate = td.startDate ?? null;
+        const nextLocation =
+          [td.eventData?.city, td.eventData?.state].filter(Boolean).join(", ") || null;
+
+        const existing = existingByTid.get(td.TID);
+        if (existing && !force) {
+          const isRecent =
+            nextStartDate !== null && nowSec - nextStartDate <= RECENT_TOURNAMENT_WINDOW_SEC;
+          const sameStandingCount =
+            standingCountByTournamentId.get(existing.id) === standingRows.length;
+          const sameMeta =
+            existing.name === nextName &&
+            existing.format === nextFormat &&
+            existing.swissNum === nextSwissNum &&
+            existing.topCut === nextTopCut &&
+            existing.playerCount === standingRows.length &&
+            existing.startDate === nextStartDate &&
+            existing.location === nextLocation &&
+            sameStandingCount &&
+            JSON.stringify(existing.decks) === JSON.stringify(decksPayload);
+
+          if (!isRecent && sameMeta) {
+            skipped++;
+            continue;
+          }
+        }
+
+        const tournament = existing ?? tRepo.create({ tid: td.TID });
+        if (existing) {
+          updated++;
+          updatedTournamentIds.push(existing.id);
+        } else {
+          created++;
+        }
+
+        tournament.name = nextName;
+        tournament.format = nextFormat;
+        tournament.swissNum = nextSwissNum;
+        tournament.topCut = nextTopCut;
         tournament.playerCount = standingRows.length;
+        tournament.startDate = nextStartDate;
+        tournament.location = nextLocation;
         tournament.decks = decksPayload;
-        await tRepo.save(tournament);
 
-        // Resolve leader card ids: match full names first ("Akali, Rogue Assassin"),
-        // then fall back to base names ("Akali")
-        const baseList = Array.from(leaderNames);
-        const fullList = Array.from(leaderFullNames);
-        const searchNames = [...new Set([...baseList, ...fullList])];
-        const leaderCards = searchNames.length
-          ? await cardRepo
-              .createQueryBuilder("card")
-              .where("card.type = :type", { type: "Legend" })
-              .andWhere("card.name IN (:...names)", { names: searchNames })
-              .getMany()
-          : [];
-        // Prefer cards with images; keep first occurrence per name
-        const byName = new Map<string, Card>();
-        for (const c of leaderCards) {
-          const existing = byName.get(c.name);
-          if (!existing || (!existing.imageUrl && c.imageUrl)) byName.set(c.name, c);
-        }
-        const baseMap = new Map(baseList.map(n => {
-          const direct = byName.get(n);
-          const viaFull = fullList.find(f => normalizeLeader(f) === n);
-          return [n, (direct || (viaFull ? byName.get(viaFull) : undefined))?.id ?? null];
-        }));
-
-        // Replace standings for this tournament
-        await sRepo.delete({ tournamentId: tournament.id });
-        for (const { row, legendFullName } of standingRows) {
-          const standing = sRepo.create({
-            tournamentId: tournament.id,
-            playerName: row.playerName!,
-            leaderName: row.leaderName,
-            placement: row.placement ?? null,
-            wins: row.wins ?? 0,
-            losses: row.losses ?? 0,
-            draws: row.draws ?? 0,
-            decklist: row.decklist ?? null,
-            deckCards: row.deckCards ?? [],
-            leaderCardId:
-              (legendFullName ? byName.get(legendFullName)?.id : undefined) ??
-              baseMap.get(row.leaderName!) ??
-              null,
-          });
-          await sRepo.save(standing);
-        }
-
-
+        tournamentsToSave.push(tournament);
+        preparedStandings.push({ tournament, rows: standingRows });
       } catch (e) {
         errors.push(`${td?.TID || "unknown"}: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
+    if (tournamentsToSave.length > 0) {
+      await db.transaction(async (manager) => {
+        await manager.getRepository(Tournament).save(tournamentsToSave, { chunk: 50 });
+
+        if (updatedTournamentIds.length > 0) {
+          await manager
+            .createQueryBuilder()
+            .delete()
+            .from(TournamentStanding)
+            .where("tournamentId IN (:...ids)", { ids: updatedTournamentIds })
+            .execute();
+        }
+
+        const allStandingValues = preparedStandings.flatMap(({ tournament, rows }) =>
+          rows.map((r) => ({
+            tournamentId: tournament.id,
+            playerName: r.playerName,
+            leaderName: r.leaderName,
+            placement: r.placement,
+            wins: r.wins,
+            losses: r.losses,
+            draws: r.draws,
+            decklist: r.decklist,
+            deckCards: r.deckCards,
+            leaderCardId: r.leaderCardId,
+          }))
+        );
+
+        for (let i = 0; i < allStandingValues.length; i += STANDING_INSERT_CHUNK_SIZE) {
+          const chunk = allStandingValues.slice(i, i + STANDING_INSERT_CHUNK_SIZE);
+          await manager
+            .createQueryBuilder()
+            .insert()
+            .into(TournamentStanding)
+            .values(chunk)
+            .execute();
+        }
+      });
+    }
+
+    const durationMs = Date.now() - startedAt;
     await logSync({
       status: "success",
       trigger,
@@ -198,7 +315,7 @@ async function runSync(req: NextRequest) {
       updated,
       skipped,
       errors,
-      durationMs: Date.now() - startedAt,
+      durationMs,
     });
 
     return NextResponse.json({
@@ -208,6 +325,7 @@ async function runSync(req: NextRequest) {
       updated,
       skipped,
       errors,
+      durationMs,
     });
   } catch (error) {
     console.error("TopDeck sync failed:", error);

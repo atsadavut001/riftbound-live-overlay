@@ -7,6 +7,7 @@ interface SyncResult {
   created?: number;
   updated?: number;
   skipped?: number;
+  durationMs?: number;
   errors?: string[];
 }
 
@@ -25,6 +26,18 @@ interface SyncLog {
   createdAt: string;
 }
 
+async function fetchSyncLogs(): Promise<SyncLog[] | null> {
+  try {
+    const res = await fetch("/api/admin/meta/sync/logs");
+    if (!res.ok) return null;
+    const text = await res.text();
+    const parsed = JSON.parse(text);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function AdminMetaSyncPage() {
   const [last, setLast] = useState(30);
   const [loading, setLoading] = useState(false);
@@ -33,17 +46,19 @@ export default function AdminMetaSyncPage() {
   const [logs, setLogs] = useState<SyncLog[]>([]);
 
   const loadLogs = useCallback(async () => {
-    try {
-      const res = await fetch("/api/admin/meta/sync/logs");
-      if (res.ok) setLogs(await res.json());
-    } catch {
-      // ignore: the log list is informational
-    }
+    const data = await fetchSyncLogs();
+    if (data) setLogs(data);
   }, []);
 
   useEffect(() => {
-    loadLogs();
-  }, [loadLogs]);
+    let active = true;
+    fetchSyncLogs().then((data) => {
+      if (active && data) setLogs(data);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const runSync = async () => {
     setLoading(true);
@@ -55,8 +70,23 @@ export default function AdminMetaSyncPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ last }),
       });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || "Sync failed");
+      const raw = await res.text();
+      let json: (SyncResult & { error?: string }) | null = null;
+      try {
+        json = raw ? JSON.parse(raw) : null;
+      } catch {
+        // Server/proxy returned plain text or HTML (e.g. Vercel 504 "An error occurred...")
+      }
+      if (!res.ok) {
+        const fallbackMsg =
+          res.status === 504
+            ? "การซิงก์ใช้เวลานานเกินกำหนด (HTTP 504 Timeout) — ลองลดจำนวนวันย้อนหลังหรือกดซิงก์ซ้ำอีกครั้ง"
+            : `HTTP ${res.status}: ${raw.slice(0, 200) || "Server error"}`;
+        throw new Error(json?.error || fallbackMsg);
+      }
+      if (!json) {
+        throw new Error(`เซิร์ฟเวอร์ตอบกลับไม่ใช่ JSON: ${raw.slice(0, 200)}`);
+      }
       setResult(json);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -104,7 +134,14 @@ export default function AdminMetaSyncPage() {
 
       {result && (
         <div className="bg-[#111] border border-[var(--border)] rounded-lg p-6">
-          <h2 className="font-semibold mb-3 text-green-400">ผลลัพธ์</h2>
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="font-semibold text-green-400">ผลลัพธ์</h2>
+            {typeof result.durationMs === "number" && (
+              <span className="text-xs text-gray-400">
+                ใช้เวลา {(result.durationMs / 1000).toFixed(1)} วิ
+              </span>
+            )}
+          </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-4">
             <div>
               <div className="text-xl font-bold">{result.total ?? 0}</div>
